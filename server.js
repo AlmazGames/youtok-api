@@ -45,7 +45,7 @@ app.post('/api/users', asyncHandler(async (req, res) => {
   const { rows } = await pool.query(
     `INSERT INTO users (username, nickname)
      VALUES ($1, $2)
-     RETURNING id, username, nickname, avatar_url`,
+     RETURNING id, username, nickname`,
     [rawUsername, nickname]
   );
 
@@ -68,7 +68,7 @@ app.patch('/api/users/:id', asyncHandler(async (req, res) => {
     `UPDATE users
      SET nickname = $1
      WHERE id = $2
-     RETURNING id, username, nickname, avatar_url`,
+     RETURNING id, username, nickname`,
     [nickname, id]
   );
 
@@ -79,13 +79,56 @@ app.patch('/api/users/:id', asyncHandler(async (req, res) => {
   return res.json(rows[0]);
 }));
 
+// Публичный профиль пользователя, суммарная статистика и его видео
+app.get('/api/users/:username', asyncHandler(async (req, res) => {
+  const username = String(req.params.username || '').trim().toLowerCase().replace(/^@+/, '');
+  if (!username) {
+    return res.status(400).json({ error: 'bad username' });
+  }
+
+  const userRes = await pool.query(
+    `SELECT id, username, nickname
+     FROM users
+     WHERE LOWER(username) = $1`,
+    [username]
+  );
+  if (userRes.rows.length === 0) {
+    return res.status(404).json({ error: 'Пользователь не найден' });
+  }
+  const user = userRes.rows[0];
+
+  const videosRes = await pool.query(
+    `SELECT v.id, v.video_url, v.caption, v.created_at,
+            (SELECT COUNT(*)::int FROM video_views vv WHERE vv.video_id = v.id) AS views,
+            (SELECT COUNT(*)::int FROM video_likes vl WHERE vl.video_id = v.id) AS likes
+     FROM videos v
+     WHERE v.author_id = $1 AND v.status = 'active'
+     ORDER BY v.id DESC`,
+    [user.id]
+  );
+
+  const videos = videosRes.rows;
+  const totalLikes = videos.reduce((acc, v) => acc + Number(v.likes || 0), 0);
+  const totalViews = videos.reduce((acc, v) => acc + Number(v.views || 0), 0);
+
+  res.json({
+    user,
+    stats: {
+      videos: videos.length,
+      likes: totalLikes,
+      views: totalViews,
+    },
+    videos,
+  });
+}));
+
 app.get('/api/feed', asyncHandler(async (req, res) => {
   const limit = Math.min(Math.max(Number(req.query.limit) || 5, 1), 20);
   const cursor = Math.max(Number(req.query.cursor) || 0, 0);
 
   const { rows } = await pool.query(
     `SELECT v.id, v.video_url, v.caption, v.created_at,
-            u.username, u.nickname, u.avatar_url,
+            u.username, u.nickname,
             (SELECT COUNT(*)::int FROM video_views vv WHERE vv.video_id = v.id) AS views,
             (SELECT COUNT(*)::int FROM video_likes vl WHERE vl.video_id = v.id) AS likes
      FROM videos v
