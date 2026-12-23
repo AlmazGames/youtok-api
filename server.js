@@ -20,6 +20,13 @@ const pool = new Pool({
 
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
+function parseUserIdHeader(req) {
+  const raw = req.header('x-user-id');
+  if (!raw) return null;
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
 // Регистрация нового пользователя (ID выдаёт Postgres)
@@ -79,12 +86,14 @@ app.patch('/api/users/:id', asyncHandler(async (req, res) => {
   return res.json(rows[0]);
 }));
 
-// Публичный профиль пользователя, суммарная статистика и его видео
+// Публичный профиль пользователя, статистика подписок/лайков/просмотров и его видео
 app.get('/api/users/:username', asyncHandler(async (req, res) => {
   const username = String(req.params.username || '').trim().toLowerCase().replace(/^@+/, '');
   if (!username) {
     return res.status(400).json({ error: 'bad username' });
   }
+
+  const viewerId = parseUserIdHeader(req);
 
   const userRes = await pool.query(
     `SELECT id, username, nickname
@@ -97,19 +106,35 @@ app.get('/api/users/:username', asyncHandler(async (req, res) => {
   }
   const user = userRes.rows[0];
 
-  const videosRes = await pool.query(
-    `SELECT v.id, v.video_url, v.caption, v.created_at,
-            (SELECT COUNT(*)::int FROM video_views vv WHERE vv.video_id = v.id) AS views,
-            (SELECT COUNT(*)::int FROM video_likes vl WHERE vl.video_id = v.id) AS likes
-     FROM videos v
-     WHERE v.author_id = $1 AND v.status = 'active'
-     ORDER BY v.id DESC`,
-    [user.id]
-  );
+  const [videosRes, followStatsRes, isFollowingRes] = await Promise.all([
+    pool.query(
+      `SELECT v.id, v.video_url, v.caption, v.created_at,
+              (SELECT COUNT(*)::int FROM video_views vv WHERE vv.video_id = v.id) AS views,
+              (SELECT COUNT(*)::int FROM video_likes vl WHERE vl.video_id = v.id) AS likes,
+              (SELECT COUNT(*)::int FROM comments c WHERE c.video_id = v.id) AS comments_count
+       FROM videos v
+       WHERE v.author_id = $1 AND v.status = 'active'
+       ORDER BY v.id DESC`,
+      [user.id]
+    ),
+    pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS followers,
+         (SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following`,
+      [user.id]
+    ),
+    viewerId
+      ? pool.query(
+          `SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2 LIMIT 1`,
+          [viewerId, user.id]
+        )
+      : Promise.resolve({ rows: [] }),
+  ]);
 
   const videos = videosRes.rows;
   const totalLikes = videos.reduce((acc, v) => acc + Number(v.likes || 0), 0);
   const totalViews = videos.reduce((acc, v) => acc + Number(v.views || 0), 0);
+  const fStats = followStatsRes.rows[0] || { followers: 0, following: 0 };
 
   res.json({
     user,
@@ -117,8 +142,59 @@ app.get('/api/users/:username', asyncHandler(async (req, res) => {
       videos: videos.length,
       likes: totalLikes,
       views: totalViews,
+      followers: Number(fStats.followers || 0),
+      following: Number(fStats.following || 0),
+      isFollowing: isFollowingRes.rows.length > 0,
     },
     videos,
+  });
+}));
+
+// Подписка / отписка от пользователя
+app.post('/api/users/:username/follow', asyncHandler(async (req, res) => {
+  const followerId = parseUserIdHeader(req);
+  if (!followerId) {
+    return res.status(401).json({ error: 'Нужен аккаунт (x-user-id)' });
+  }
+
+  const username = String(req.params.username || '').trim().toLowerCase().replace(/^@+/, '');
+  const targetRes = await pool.query(
+    `SELECT id FROM users WHERE LOWER(username) = $1`,
+    [username]
+  );
+  if (targetRes.rows.length === 0) {
+    return res.status(404).json({ error: 'Пользователь не найден' });
+  }
+  const followingId = targetRes.rows[0].id;
+
+  if (followerId === followingId) {
+    return res.status(400).json({ error: 'Нельзя подписаться на самого себя' });
+  }
+
+  const del = await pool.query(
+    `DELETE FROM follows WHERE follower_id = $1 AND following_id = $2`,
+    [followerId, followingId]
+  );
+
+  let following = false;
+  if (del.rowCount === 0) {
+    await pool.query(
+      `INSERT INTO follows (follower_id, following_id)
+       VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`,
+      [followerId, followingId]
+    );
+    following = true;
+  }
+
+  const countRes = await pool.query(
+    `SELECT COUNT(*)::int AS followers FROM follows WHERE following_id = $1`,
+    [followingId]
+  );
+
+  res.json({
+    following,
+    followers: Number(countRes.rows[0]?.followers || 0),
   });
 }));
 
@@ -130,7 +206,8 @@ app.get('/api/feed', asyncHandler(async (req, res) => {
     `SELECT v.id, v.video_url, v.caption, v.created_at,
             u.username, u.nickname,
             (SELECT COUNT(*)::int FROM video_views vv WHERE vv.video_id = v.id) AS views,
-            (SELECT COUNT(*)::int FROM video_likes vl WHERE vl.video_id = v.id) AS likes
+            (SELECT COUNT(*)::int FROM video_likes vl WHERE vl.video_id = v.id) AS likes,
+            (SELECT COUNT(*)::int FROM comments c WHERE c.video_id = v.id) AS comments_count
      FROM videos v
      JOIN users u ON u.id = v.author_id
      WHERE v.status = 'active' AND ($1 = 0 OR v.id < $1)
@@ -143,9 +220,9 @@ app.get('/api/feed', asyncHandler(async (req, res) => {
 }));
 
 app.post('/api/videos', asyncHandler(async (req, res) => {
-  const authorId = Number(req.header('x-user-id'));
+  const authorId = parseUserIdHeader(req);
   const { video_url, caption = '' } = req.body || {};
-  if (!Number.isInteger(authorId) || authorId <= 0 || !video_url) {
+  if (!authorId || !video_url) {
     return res.status(400).json({ error: 'authorId and video_url required' });
   }
 
@@ -159,9 +236,9 @@ app.post('/api/videos', asyncHandler(async (req, res) => {
 }));
 
 app.post('/api/videos/:id/view', asyncHandler(async (req, res) => {
-  const userId = Number(req.header('x-user-id'));
+  const userId = parseUserIdHeader(req);
   const videoId = Number(req.params.id);
-  if (!Number.isInteger(userId) || userId <= 0 || !Number.isInteger(videoId) || videoId <= 0) {
+  if (!userId || !Number.isInteger(videoId) || videoId <= 0) {
     return res.status(400).json({ error: 'bad input' });
   }
 
@@ -175,9 +252,9 @@ app.post('/api/videos/:id/view', asyncHandler(async (req, res) => {
 }));
 
 app.post('/api/videos/:id/like', asyncHandler(async (req, res) => {
-  const userId = Number(req.header('x-user-id'));
+  const userId = parseUserIdHeader(req);
   const videoId = Number(req.params.id);
-  if (!Number.isInteger(userId) || userId <= 0 || !Number.isInteger(videoId) || videoId <= 0) {
+  if (!userId || !Number.isInteger(videoId) || videoId <= 0) {
     return res.status(400).json({ error: 'bad input' });
   }
 
@@ -194,6 +271,122 @@ app.post('/api/videos/:id/like', asyncHandler(async (req, res) => {
     [userId, videoId]
   );
   res.json({ liked: true });
+}));
+
+// Список комментариев и ответов к видео
+app.get('/api/videos/:id/comments', asyncHandler(async (req, res) => {
+  const videoId = Number(req.params.id);
+  if (!Number.isInteger(videoId) || videoId <= 0) {
+    return res.status(400).json({ error: 'bad video id' });
+  }
+
+  const viewerId = parseUserIdHeader(req);
+
+  const { rows } = await pool.query(
+    `SELECT c.id, c.video_id, c.author_id, c.parent_id, c.body, c.created_at,
+            u.username AS author_username,
+            u.nickname AS author_nickname,
+            (SELECT COUNT(*)::int FROM comment_likes cl WHERE cl.comment_id = c.id) AS likes,
+            CASE WHEN $2::int IS NULL THEN false
+                 ELSE EXISTS(
+                   SELECT 1 FROM comment_likes cl2
+                   WHERE cl2.comment_id = c.id AND cl2.user_id = $2::int
+                 )
+            END AS liked
+     FROM comments c
+     JOIN users u ON u.id = c.author_id
+     WHERE c.video_id = $1
+     ORDER BY c.id ASC`,
+    [videoId, viewerId]
+  );
+
+  res.json({ items: rows });
+}));
+
+// Создать комментарий или ответ на комментарий
+app.post('/api/videos/:id/comments', asyncHandler(async (req, res) => {
+  const authorId = parseUserIdHeader(req);
+  const videoId = Number(req.params.id);
+  const body = String(req.body?.body || '').trim();
+  const rawParentId = req.body?.parent_id;
+  const parentId = rawParentId === null || rawParentId === undefined || rawParentId === ''
+    ? null
+    : Number(rawParentId);
+
+  if (!authorId || !Number.isInteger(videoId) || videoId <= 0) {
+    return res.status(400).json({ error: 'bad input' });
+  }
+  if (!body || body.length > 500) {
+    return res.status(400).json({ error: 'Комментарий должен быть от 1 до 500 символов' });
+  }
+
+  let resolvedParentId = null;
+  if (parentId !== null) {
+    if (!Number.isInteger(parentId) || parentId <= 0) {
+      return res.status(400).json({ error: 'bad parent_id' });
+    }
+    const parentRes = await pool.query(
+      `SELECT id, parent_id FROM comments WHERE id = $1 AND video_id = $2`,
+      [parentId, videoId]
+    );
+    if (parentRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Родительский комментарий не найден' });
+    }
+    // Держим максимум 1 уровень вложенности (ответ на ответ крепится к корневому комментарию)
+    resolvedParentId = parentRes.rows[0].parent_id ?? parentRes.rows[0].id;
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO comments (video_id, author_id, parent_id, body)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, video_id, author_id, parent_id, body, created_at`,
+    [videoId, authorId, resolvedParentId, body]
+  );
+
+  const userRes = await pool.query(
+    `SELECT username, nickname FROM users WHERE id = $1`,
+    [authorId]
+  );
+
+  res.status(201).json({
+    ...rows[0],
+    author_username: userRes.rows[0]?.username || 'user',
+    author_nickname: userRes.rows[0]?.nickname || 'Пользователь',
+    likes: 0,
+    liked: false,
+  });
+}));
+
+// Лайк / дизлайк комментария
+app.post('/api/comments/:id/like', asyncHandler(async (req, res) => {
+  const userId = parseUserIdHeader(req);
+  const commentId = Number(req.params.id);
+  if (!userId || !Number.isInteger(commentId) || commentId <= 0) {
+    return res.status(400).json({ error: 'bad input' });
+  }
+
+  const del = await pool.query(
+    `DELETE FROM comment_likes WHERE user_id = $1 AND comment_id = $2`,
+    [userId, commentId]
+  );
+
+  let liked = false;
+  if (del.rowCount === 0) {
+    await pool.query(
+      `INSERT INTO comment_likes (user_id, comment_id)
+       VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`,
+      [userId, commentId]
+    );
+    liked = true;
+  }
+
+  const countRes = await pool.query(
+    `SELECT COUNT(*)::int AS likes FROM comment_likes WHERE comment_id = $1`,
+    [commentId]
+  );
+
+  res.json({ liked, likes: Number(countRes.rows[0]?.likes || 0) });
 }));
 
 app.post('/api/videos/:id/hide', asyncHandler(async (req, res) => {
