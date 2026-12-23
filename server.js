@@ -7,7 +7,7 @@ app.use(express.json());
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type,x-user-id,x-role,x-admin-token');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
@@ -21,6 +21,63 @@ const pool = new Pool({
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
+
+// Регистрация нового пользователя (ID выдаёт Postgres)
+app.post('/api/users', asyncHandler(async (req, res) => {
+  const rawUsername = String(req.body?.username || '').trim().toLowerCase().replace(/^@+/, '');
+  const nickname = String(req.body?.nickname || '').trim();
+
+  if (!rawUsername || !nickname) {
+    return res.status(400).json({ error: 'Нужны username и nickname' });
+  }
+  if (!/^[a-z0-9_]{3,24}$/.test(rawUsername)) {
+    return res.status(400).json({ error: 'Юзер: 3-24 символа (a-z, 0-9, _)' });
+  }
+
+  const existing = await pool.query(
+    'SELECT id FROM users WHERE LOWER(username) = $1',
+    [rawUsername]
+  );
+  if (existing.rows.length > 0) {
+    return res.status(409).json({ error: 'Такой юзер уже занят' });
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO users (username, nickname)
+     VALUES ($1, $2)
+     RETURNING id, username, nickname, avatar_url`,
+    [rawUsername, nickname]
+  );
+
+  return res.status(201).json(rows[0]);
+}));
+
+// Смена только ника (id и username менять нельзя)
+app.patch('/api/users/:id', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const nickname = String(req.body?.nickname || '').trim();
+
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Некорректный ID' });
+  }
+  if (!nickname) {
+    return res.status(400).json({ error: 'Ник не может быть пустым' });
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE users
+     SET nickname = $1
+     WHERE id = $2
+     RETURNING id, username, nickname, avatar_url`,
+    [nickname, id]
+  );
+
+  if (rows.length === 0) {
+    return res.status(404).json({ error: 'Пользователь не найден' });
+  }
+
+  return res.json(rows[0]);
+}));
 
 app.get('/api/feed', asyncHandler(async (req, res) => {
   const limit = Math.min(Math.max(Number(req.query.limit) || 5, 1), 20);
